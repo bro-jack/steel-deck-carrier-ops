@@ -24,6 +24,11 @@ let rings = makeRings(seed, mode.rings, mode.ringRadius);
 let jet = freshJet(mode);
 const scene = buildScene(seed);
 scene.setRings(rings);
+// ?tier=3840 locks the render tier (hi-res screenshot capture): the
+// adaptive scaler is disabled and frames render at that width, then the
+// page screenshot downscales them. Normal play never passes it.
+const tierParam = Number(params.get('tier') || 0);
+if (tierParam) scene.setTier(tierParam, true);
 // The canvas goes in FIRST, under the HUD and the screens: appended last it
 // would paint over the whole HUD and the win screen.
 document.body.insertBefore(scene.renderer.domElement, document.body.firstChild);
@@ -335,6 +340,12 @@ document.getElementById('btn-touch-mute').addEventListener('click', toggleMute);
 window.__steelDeck = {
   audio: () => audio.levels(),
   input: () => input.touchState(),
+  render: () => scene.getTier(),
+  // Test-only hook: nudge the live jet state (fuel, damage, phase,
+  // ringsPassed) so the automated checks can reach the danger / win /
+  // crash music states without flying a whole sortie. The game itself
+  // never calls it, and it changes no shipped behaviour.
+  debugSetJet: (patch) => { Object.assign(jet, patch); },
 };
 
 let lastT = performance.now();
@@ -346,10 +357,15 @@ function frame(now) {
   lastT = now;
   if (shotName && !shotDone) return; // frozen frame: render once below instead
   if (!paused && jet.phase !== PHASE.TITLE) stepGame(dt);
-  audio.frame(jet, paused); // engine + wind + stall + menu surf, from live state
+  audio.frame(jet, paused, rings.length); // engine + wind + stall + menu surf + music intensity, from live state
   scene.update(jet, rings, jet.time, dt);
   hud.update(jet, rings, jet.time, () => audio.alarm());
+  const renderStart = performance.now();
   scene.renderer.render(scene.scene, scene.camera);
+  // Adaptive resolution: the render cost is the deciding signal (rAF
+  // intervals are vsync-bound even on an idle GPU, so they alone cannot
+  // prove headroom). dt here is the clamped frame interval.
+  scene.adaptiveTick(dt * 1000, performance.now() - renderStart);
 }
 
 if (shotName) {
