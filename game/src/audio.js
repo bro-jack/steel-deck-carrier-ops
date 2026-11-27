@@ -42,6 +42,18 @@ export function makeAudio() {
   let musicNextBar = null;
   let musicBar = 0;
   let musicNotes = 0;
+  // Intensity: the music follows the sortie — calm on the menu, a touch
+  // louder once airborne, TENSE when the sortie is in danger (fuel under
+  // 25%, any damage, the last two rings, or the final approach), then
+  // resolving calm on the trap and fading out on a crash. `tension` is
+  // smoothed in JS (tau ~0.7 s) so the danger layer crossfades in and out
+  // instead of snapping — and so the automated check can watch it move
+  // even on this VM's frozen audio clock.
+  let tensionGain = null;
+  let tension = 0;
+  let tensionTarget = 0;
+  let intensity = 'title';
+  let lastFrameNow = 0;
 
   // Schedule one bar of the loop starting at `t0` (audio-clock time).
   function scheduleBar(bar, t0) {
@@ -63,10 +75,11 @@ export function makeAudio() {
       o.stop(t0 + BAR + 1.3);
       musicNotes += 1;
     }
-    // Sparse melody: one soft sine, halfway through the bar.
+    // Sparse melody: one soft sine, halfway through the bar. In danger
+    // it jumps an octave — the same tune, suddenly urgent.
     const m = ctx.createOscillator();
     m.type = 'sine';
-    m.frequency.value = MELODY[bar];
+    m.frequency.value = MELODY[bar] * (tension > 0.5 ? 2 : 1);
     const mg = ctx.createGain();
     const mt = t0 + 1.0;
     mg.gain.setValueAtTime(0, mt);
@@ -90,6 +103,39 @@ export function makeAudio() {
     p.start(t0);
     p.stop(t0 + 1.3);
     musicNotes += 1;
+    // Danger layer, booked only while the tension is up: a second pulse
+    // on the half-bar (the heartbeat doubles), plus a dissonant shimmer
+    // a tritone above the chord root. Both ride the tension bus, so when
+    // the danger passes the layer crossfades out instead of cutting off
+    // mid-note — and when the music is switched off or muted, the bus
+    // drops to silence with it.
+    if (tension > 0.3) {
+      const p2 = ctx.createOscillator();
+      p2.type = 'sine';
+      p2.frequency.value = 110;
+      const p2g = ctx.createGain();
+      p2g.gain.setValueAtTime(0.001, t0 + 1.0);
+      p2g.gain.linearRampToValueAtTime(0.35 * tension, t0 + 1.08);
+      p2g.gain.exponentialRampToValueAtTime(0.001, t0 + 2.2);
+      p2.connect(p2g);
+      p2g.connect(tensionGain);
+      p2.start(t0 + 1.0);
+      p2.stop(t0 + 2.3);
+      musicNotes += 1;
+      const s = ctx.createOscillator();
+      s.type = 'sine';
+      s.frequency.value = chord.freqs[0] * 1.4142; // tritone above the root
+      const sg = ctx.createGain();
+      sg.gain.setValueAtTime(0, t0);
+      sg.gain.linearRampToValueAtTime(0.1 * tension, t0 + 0.9);
+      sg.gain.setValueAtTime(0.1 * tension, t0 + BAR);
+      sg.gain.linearRampToValueAtTime(0, t0 + BAR + 1.0);
+      s.connect(sg);
+      sg.connect(tensionGain);
+      s.start(t0);
+      s.stop(t0 + BAR + 1.1);
+      musicNotes += 1;
+    }
   }
 
   function ensure() {
@@ -167,6 +213,12 @@ export function makeAudio() {
     musicGain = ctx.createGain();
     musicGain.gain.value = 0;
     musicGain.connect(ctx.destination);
+    // Tension bus: the danger layer (half-bar pulse, dissonant shimmer)
+    // rides here, so it can fade in and out independently of the calm
+    // loop underneath it.
+    tensionGain = ctx.createGain();
+    tensionGain.gain.value = 0;
+    tensionGain.connect(ctx.destination);
     return ctx;
   }
 
@@ -281,6 +333,7 @@ export function makeAudio() {
       if (windGain) windGain.gain.value = 0;
       if (ambGain) ambGain.gain.value = 0;
       if (musicGain) musicGain.gain.value = m ? 0 : musicGain.gain.value;
+      if (tensionGain) tensionGain.gain.value = m ? 0 : tensionGain.gain.value;
       if (m) musicNextBar = null; // stop scheduling while muted; restarts clean on unmute
     },
     isMuted() {
@@ -292,6 +345,7 @@ export function makeAudio() {
       musicOn = on;
       if (!on) {
         if (musicGain) musicGain.gain.value = 0;
+        if (tensionGain) tensionGain.gain.value = 0;
         musicNextBar = null;
       }
     },
@@ -303,7 +357,7 @@ export function makeAudio() {
     // Title screen: surf only. Flying: engine + wind follow throttle and
     // airspeed; slow and airborne means a stall warning. Paused / finished:
     // everything spins down.
-    frame(j, paused) {
+    frame(j, paused, ringsTotal = 10) {
       if (!ctx) return;
       const t = ctx.currentTime;
       const flying = !paused && (j.phase === 'catapult' || j.phase === 'flying' || j.phase === 'approach' || j.phase === 'bolter');
@@ -327,14 +381,31 @@ export function makeAudio() {
       if (ambGain) {
         ambGain.gain.setTargetAtTime(ambTarget, t, 0.4);
       }
-      // Background music: a touch louder once airborne, ducked while
-      // paused, gone when muted or switched off. The scheduler books bars
-      // ~1.2 s ahead of the audio clock; if the clock fell behind (tab
-      // suspended, or this VM's frozen clock) it re-anchors instead of
-      // piling up bars, so the loop never stutters or floods the graph.
-      const musicTarget = muted || !musicOn ? 0 : onTitle ? 0.025 : paused ? 0.012 : flying ? 0.035 : 0.02;
+      // Background music follows the sortie's intensity. Calm on the menu,
+      // a touch louder once airborne, TENSE when the sortie is in danger —
+      // fuel under 25%, any damage, the last two rings, or the final
+      // approach to the carrier — then resolving calm on the trap and
+      // fading out on a crash. The tension layer crossfades on its own
+      // bus (smoothed in JS, tau ~0.7 s), never a hard cut, and the whole
+      // loop stays well under the engine at every step (danger peaks at
+      // 0.05 against the engine's ~0.14). The scheduler books bars ~1.2 s
+      // ahead of the audio clock; if the clock fell behind (tab suspended,
+      // or this VM's frozen clock) it re-anchors instead of piling up
+      // bars, so the loop never stutters or floods the graph.
+      const danger = flying && (j.fuel < 25 || j.damage > 0 || j.phase === 'approach' || j.ringsPassed >= Math.max(1, ringsTotal - 2));
+      intensity = paused ? 'paused' : j.phase === 'title' ? 'title' : j.phase === 'trapped' ? 'win' : (j.phase === 'crashed' || j.phase === 'timeout') ? 'crash' : danger ? 'danger' : flying ? 'flying' : 'title';
+      const musicActive = !muted && musicOn;
+      tensionTarget = musicActive && intensity === 'danger' ? 1 : 0;
+      const nowMs = performance.now();
+      const dtMs = lastFrameNow ? Math.min(200, nowMs - lastFrameNow) : 16;
+      lastFrameNow = nowMs;
+      tension += (tensionTarget - tension) * (1 - Math.exp(-dtMs / 700));
+      if (Math.abs(tensionTarget - tension) < 0.002) tension = tensionTarget;
+      const MUSIC_TARGETS = { title: 0.025, flying: 0.035, danger: 0.05, win: 0.02, crash: 0.012, paused: 0.012 };
+      const musicTarget = musicActive ? MUSIC_TARGETS[intensity] : 0;
       if (musicGain) musicGain.gain.setTargetAtTime(musicTarget, t, 0.3);
-      if (!muted && musicOn) {
+      if (tensionGain) tensionGain.gain.setTargetAtTime(tension, t, 0.3);
+      if (musicActive) {
         if (musicNextBar === null || musicNextBar < t - 0.1) musicNextBar = t + 0.1;
         const horizon = t + 1.2;
         while (musicNextBar < horizon) {
@@ -345,7 +416,7 @@ export function makeAudio() {
       } else {
         musicNextBar = null;
       }
-      lastTargets = { engine: engTarget, engineFreq: Math.round(engFreq), wind: windTarget, ambient: Number(ambTarget.toFixed(3)), music: musicTarget };
+      lastTargets = { engine: engTarget, engineFreq: Math.round(engFreq), wind: windTarget, ambient: Number(ambTarget.toFixed(3)), music: musicTarget, intensity, tension: Number(tension.toFixed(2)) };
       // Stall warning: slow, airborne, still flying — two beeps, at most one
       // pair every 0.8 s, so it nags without drowning the engine.
       if (flying && j.airborne && j.speed < 30 && t - lastStall > 0.8) {
@@ -416,7 +487,7 @@ export function makeAudio() {
     // no audio device, so its context stays suspended and the live values
     // freeze; the targets prove the mapping all the same.
     levels() {
-      if (!ctx) return { ctxState: 'none', engineGain: 0, engineFreq: 0, windGain: 0, ambientGain: 0, muted, musicOn, musicTarget: 0, musicGain: 0, musicBar: 0, musicNotes: 0, musicChord: CHORDS[0].name, ...lastTargets };
+      if (!ctx) return { ctxState: 'none', engineGain: 0, engineFreq: 0, windGain: 0, ambientGain: 0, muted, musicOn, musicTarget: 0, musicGain: 0, musicBar: 0, musicNotes: 0, musicChord: CHORDS[0].name, musicIntensity: 'title', musicTension: 0, musicTensionTarget: 0, ...lastTargets };
       return {
         ctxState: ctx.state,
         engineGain: Number(engineGain.gain.value.toFixed(3)),
@@ -431,6 +502,10 @@ export function makeAudio() {
         musicNotes,
         musicChord: CHORDS[musicBar].name,
         musicLoopBars: CHORDS.length,
+        musicIntensity: intensity,
+        musicTension: Number(tension.toFixed(2)),
+        musicTensionTarget: tensionTarget,
+        musicTensionGain: Number(tensionGain.gain.value.toFixed(3)),
         engineTarget: lastTargets.engine,
         engineFreqTarget: lastTargets.engineFreq,
         windTarget: lastTargets.wind,
