@@ -13,6 +13,63 @@ const SEA_DEEP = new THREE.Color(0x1e6f8e);
 const SEA_SHALLOW = new THREE.Color(0x4da6c2);
 const SEA_SKY = new THREE.Color(0x5f97b8);
 
+// Procedural painted-metal texture: a near-white canvas with subtle
+// mottling (and, for the fuselage, faint panel seams + rivets) so a
+// surface never reads as one flat fill. The map is near-white on purpose:
+// the material colour multiplies it, so the paint colour stays exactly as
+// tuned and only gains grain. Extrude UVs are in metres, so the texture
+// tiles once per metre — the grain stays fine at every scale. Created
+// lazily (memoised) so the module stays import-safe outside the browser
+// and the parked jets reuse the player's textures.
+let metalNoiseTex = null;
+let metalPanelTex = null;
+function metalTexture(withPanelLines) {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#f4f4f4';
+  g.fillRect(0, 0, 512, 256);
+  // Mottling: hundreds of soft grey blotches, lighter and darker.
+  for (let i = 0; i < 900; i += 1) {
+    const v = 225 + Math.floor(Math.random() * 30);
+    g.fillStyle = `rgba(${v},${v},${v},0.16)`;
+    const r = 2 + Math.random() * 9;
+    g.beginPath();
+    g.arc(Math.random() * 512, Math.random() * 256, r, 0, Math.PI * 2);
+    g.fill();
+  }
+  if (withPanelLines) {
+    // Faint longitudinal + circumferential panel seams (lathe UVs: u
+    // around the fuselage, v along it), with rivet dots on the seams.
+    g.strokeStyle = 'rgba(70,80,95,0.20)';
+    g.lineWidth = 1;
+    for (let x = 32; x < 512; x += 64) {
+      g.beginPath(); g.moveTo(x, 0); g.lineTo(x, 256); g.stroke();
+    }
+    for (let y = 42; y < 256; y += 64) {
+      g.beginPath(); g.moveTo(0, y); g.lineTo(512, y); g.stroke();
+    }
+    g.fillStyle = 'rgba(70,80,95,0.25)';
+    for (let x = 32; x < 512; x += 16) {
+      for (const y of [42, 106, 170, 234]) g.fillRect(x, y, 1.5, 1.5);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  return tex;
+}
+function metalTextures() {
+  if (!metalNoiseTex) {
+    metalNoiseTex = metalTexture(false);
+    metalPanelTex = metalTexture(true);
+  }
+  return { noise: metalNoiseTex, panel: metalPanelTex };
+}
+
 // A soft radial-gradient sprite texture, drawn once on a canvas: clouds, glows.
 function puffTexture(inner, outer) {
   const c = document.createElement('canvas');
@@ -39,7 +96,7 @@ function deckTexture() {
   c.width = 256;
   c.height = 1024;
   const g = c.getContext('2d');
-  g.fillStyle = '#5b626c';
+  g.fillStyle = '#707883';
   g.fillRect(0, 0, 256, 1024);
   // Non-slip grain: thousands of faint speckles so the deck is never flat.
   for (let i = 0; i < 5200; i += 1) {
@@ -49,7 +106,7 @@ function deckTexture() {
   }
   // Angled landing strip: a diagonal band running the length of the deck,
   // from the stern (bottom, port side) toward the bow (top, starboard side).
-  g.fillStyle = 'rgba(210,214,220,0.30)';
+  g.fillStyle = 'rgba(210,214,220,0.38)';
   g.beginPath();
   g.moveTo(28, 1024);
   g.lineTo(96, 0);
@@ -106,29 +163,50 @@ function wakeTexture() {
   return tex;
 }
 
+// Rounded-rectangle shape (centred on the origin), for beveled boxes.
+function roundedRectShape(w, h, r) {
+  const s = new THREE.Shape();
+  const x = -w / 2, y = -h / 2;
+  s.moveTo(x + r, y);
+  s.lineTo(x + w - r, y);
+  s.quadraticCurveTo(x + w, y, x + w, y + r);
+  s.lineTo(x + w, y + h - r);
+  s.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  s.lineTo(x + r, y + h);
+  s.quadraticCurveTo(x, y + h, x, y + h - r);
+  s.lineTo(x, y + r);
+  s.quadraticCurveTo(x, y, x + r, y);
+  return s;
+}
+
 // The player's naval jet, built from primitives: lathed fuselage, swept wings
 // with orange tips, canted twin tails, dark glass canopy, tail hook, twin
 // nozzles with burners. Reads as a carrier fighter from every chase angle.
+// High-poly (aturan 8): the fuselage lathe runs 48 segments, the canopy
+// 32x24, fins/wings carry 3–4 bevel segments, and the paint is a procedural
+// mottled metal texture with panel seams on the fuselage — no flat fills.
 export function buildJetMesh() {
   const jet = new THREE.Group();
-  const paint = new THREE.MeshStandardMaterial({ color: 0x7d90a5, metalness: 0.35, roughness: 0.45 });
+  const tex = metalTextures();
+  const paint = new THREE.MeshStandardMaterial({ color: 0x7d90a5, metalness: 0.35, roughness: 0.45, map: tex.noise });
+  const paintPanel = new THREE.MeshStandardMaterial({ color: 0x7d90a5, metalness: 0.35, roughness: 0.45, map: tex.panel });
   const dark = new THREE.MeshStandardMaterial({ color: 0x39434e, metalness: 0.5, roughness: 0.4 });
   const gunmetal = new THREE.MeshStandardMaterial({ color: 0x556270, metalness: 0.6, roughness: 0.35 });
   const orange = new THREE.MeshStandardMaterial({ color: 0xff7a1a, metalness: 0.3, roughness: 0.5, emissive: 0x903a00, emissiveIntensity: 0.4 });
   const glass = new THREE.MeshStandardMaterial({ color: 0x1d3247, metalness: 0.9, roughness: 0.12 });
 
-  // Fuselage: one smooth lathe, nose to tail.
+  // Fuselage: one smooth lathe, nose to tail (48 segments: no facets).
   const profile = [
     [0.02, -5.4], [0.3, -4.9], [0.55, -4.0], [0.72, -2.6], [0.82, -1.0],
     [0.86, 0.6], [0.8, 2.2], [0.66, 3.6], [0.5, 4.6], [0.46, 5.2],
   ].map(([r, y]) => new THREE.Vector2(r, y));
-  const fuselage = new THREE.Mesh(new THREE.LatheGeometry(profile, 24), paint);
+  const fuselage = new THREE.Mesh(new THREE.LatheGeometry(profile, 48), paintPanel);
   fuselage.rotation.x = Math.PI / 2; // lathe axis Y -> flight axis Z (nose -z)
   fuselage.castShadow = true;
   jet.add(fuselage);
 
   // Canopy: a long low dark-glass bubble, not a pale egg.
-  const canopy = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), glass);
+  const canopy = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24), glass);
   canopy.scale.set(0.42, 0.3, 1.5);
   canopy.position.set(0, 0.62, -2.2);
   jet.add(canopy);
@@ -145,7 +223,7 @@ export function buildJetMesh() {
     s.closePath();
     return s;
   }
-  const wingGeo = new THREE.ExtrudeGeometry(wingShape(), { depth: 0.14, bevelEnabled: true, bevelThickness: 0.06, bevelSize: 0.08, bevelSegments: 2 });
+  const wingGeo = new THREE.ExtrudeGeometry(wingShape(), { depth: 0.14, bevelEnabled: true, bevelThickness: 0.08, bevelSize: 0.1, bevelSegments: 4 });
   for (const side of [-1, 1]) {
     const wing = new THREE.Mesh(wingGeo, paint);
     wing.rotation.x = -Math.PI / 2; // shape XY -> XZ planform
@@ -153,15 +231,21 @@ export function buildJetMesh() {
     wing.position.set(side * 0.4, -0.05, 0.4);
     wing.castShadow = true;
     jet.add(wing);
-    // Wingtip: a wide flat cap overlapping the wing's outer span. The wing
-    // is swept, so its tip sits AFT (z +2.3..+3.0), not at the mid-chord —
-    // a cap placed at the mid-chord floats in the air ahead of the wing.
-    const tip = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.12, 1.0), orange);
-    tip.position.set(side * 5.45, 0.0, 2.6);
+    // Wingtip: a soft-edged orange cap overlapping the wing's outer span.
+    // The wing is swept, so its tip sits AFT (z +2.3..+3.0), not at the
+    // mid-chord — a cap placed at the mid-chord floats in the air ahead
+    // of the wing.
+    const tip = new THREE.Mesh(
+      new THREE.ExtrudeGeometry(roundedRectShape(1.0, 1.0, 0.25), { depth: 0.06, bevelEnabled: true, bevelThickness: 0.03, bevelSize: 0.03, bevelSegments: 2 }),
+      orange,
+    );
+    tip.rotation.x = -Math.PI / 2;
+    tip.position.set(side * 5.45, -0.03, 2.6);
     jet.add(tip);
   }
 
-  // Twin canted tail fins, gunmetal, plus low stabilators.
+  // Twin canted tail fins, gunmetal, plus low stabilators (extruded
+  // trapezoids with soft bevels — the old stabilators were flat boxes).
   for (const side of [-1, 1]) {
     const finShape = new THREE.Shape();
     finShape.moveTo(0, 0);
@@ -171,7 +255,7 @@ export function buildJetMesh() {
     finShape.lineTo(-0.2, 0.6);
     finShape.closePath();
     const fin = new THREE.Mesh(
-      new THREE.ExtrudeGeometry(finShape, { depth: 0.12, bevelEnabled: true, bevelThickness: 0.04, bevelSize: 0.05, bevelSegments: 1 }),
+      new THREE.ExtrudeGeometry(finShape, { depth: 0.12, bevelEnabled: true, bevelThickness: 0.04, bevelSize: 0.05, bevelSegments: 3 }),
       gunmetal,
     );
     // -90° about Y so the fin sweeps BACK toward the tail (a +90° turn would
@@ -180,17 +264,30 @@ export function buildJetMesh() {
     fin.rotation.z = side * -0.28; // canted outward
     fin.position.set(side * 0.55, 0.55, 3.4);
     jet.add(fin);
-    const stab = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.1, 1.1), paint);
-    stab.position.set(side * 1.6, 0.1, 4.2);
-    stab.rotation.y = side * -0.3;
+    const stabShape = new THREE.Shape();
+    stabShape.moveTo(0, 0);
+    stabShape.lineTo(2.4, -0.9);
+    stabShape.lineTo(2.7, -0.5);
+    stabShape.lineTo(0.5, 0.7);
+    stabShape.closePath();
+    const stab = new THREE.Mesh(
+      new THREE.ExtrudeGeometry(stabShape, { depth: 0.08, bevelEnabled: true, bevelThickness: 0.04, bevelSize: 0.05, bevelSegments: 3 }),
+      paint,
+    );
+    stab.rotation.x = -Math.PI / 2;
+    stab.scale.x = side;
+    stab.position.set(side * 0.4, 0.08, 4.2);
     jet.add(stab);
-    // Intake ramps with dark mouths.
-    const intake = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.9, 2.2), dark);
-    intake.position.set(side * 0.85, -0.35, -0.6);
+    // Intake ramps with dark mouths: rounded, beveled — not a flat box.
+    const intake = new THREE.Mesh(
+      new THREE.ExtrudeGeometry(roundedRectShape(0.7, 0.9, 0.15), { depth: 2.2, bevelEnabled: true, bevelThickness: 0.08, bevelSize: 0.08, bevelSegments: 2 }),
+      dark,
+    );
+    intake.position.set(side * 0.85, -0.35, -1.7);
     jet.add(intake);
     // Nav lights: red port, green starboard, at the swept wingtips (aft).
     const nav = new THREE.Mesh(
-      new THREE.SphereGeometry(0.09, 8, 8),
+      new THREE.SphereGeometry(0.09, 12, 10),
       new THREE.MeshBasicMaterial({ color: side < 0 ? 0xff2a2a : 0x2aff5a }),
     );
     nav.position.set(side * 5.9, 0.05, 2.7);
@@ -200,12 +297,12 @@ export function buildJetMesh() {
   // Twin nozzles: dark funnels, recessed, with a burner cone each.
   const burners = [];
   for (const side of [-1, 1]) {
-    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.26, 0.9, 16, 1, true), new THREE.MeshStandardMaterial({ color: 0x14181d, metalness: 0.7, roughness: 0.5, side: THREE.DoubleSide }));
+    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.26, 0.9, 32, 1, true), new THREE.MeshStandardMaterial({ color: 0x14181d, metalness: 0.7, roughness: 0.5, side: THREE.DoubleSide }));
     nozzle.rotation.x = Math.PI / 2;
     nozzle.position.set(side * 0.42, 0, 5.3);
     jet.add(nozzle);
     const flame = new THREE.Mesh(
-      new THREE.ConeGeometry(0.14, 1.1, 12),
+      new THREE.ConeGeometry(0.14, 1.1, 24),
       new THREE.MeshBasicMaterial({ color: 0xff9a3c, transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false }),
     );
     flame.rotation.x = -Math.PI / 2; // point aft (+z)
@@ -228,13 +325,19 @@ export function buildJetMesh() {
 }
 
 // The carrier: extruded hull, painted deck, island, mast, parked jets, wake.
+// High-poly (aturan 8): the hull carries a rounded chine (bevel), the
+// island is a beveled extrusion instead of a flat box, and the steel gets
+// the same procedural grain as the jet — no flat fills on the big surfaces.
 function buildCarrier() {
   const group = new THREE.Group();
-  const hullMat = new THREE.MeshStandardMaterial({ color: 0x46505c, metalness: 0.55, roughness: 0.5 });
+  const tex = metalTextures();
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x46505c, metalness: 0.55, roughness: 0.5, map: tex.noise });
   const deckMat = new THREE.MeshStandardMaterial({ map: deckTexture(), metalness: 0.25, roughness: 0.75 });
-  const islandMat = new THREE.MeshStandardMaterial({ color: 0x67707a, metalness: 0.5, roughness: 0.5 });
+  const islandMat = new THREE.MeshStandardMaterial({ color: 0x67707a, metalness: 0.5, roughness: 0.5, map: tex.noise });
 
-  // Hull: top-view outline, pointed bow, flat stern, extruded down 12 m.
+  // Hull: top-view outline, pointed bow, flat stern, extruded down 12 m,
+  // with a rounded chine so the waterline edge catches the dawn light
+  // instead of drawing one hard black line.
   const hullShape = new THREE.Shape();
   hullShape.moveTo(-34, -160);
   hullShape.lineTo(-34, 110);
@@ -244,10 +347,10 @@ function buildCarrier() {
   hullShape.lineTo(34, 110);
   hullShape.lineTo(34, -160);
   hullShape.closePath();
-  const hullGeo = new THREE.ExtrudeGeometry(hullShape, { depth: 12, bevelEnabled: false });
+  const hullGeo = new THREE.ExtrudeGeometry(hullShape, { depth: 12, bevelEnabled: true, bevelThickness: 1.2, bevelSize: 1.2, bevelSegments: 2 });
   hullGeo.rotateX(Math.PI / 2); // shape XY -> XZ, extrude down
   const hull = new THREE.Mesh(hullGeo, hullMat);
-  hull.position.y = DECK_HEIGHT; // deck level; hull hangs below it
+  hull.position.y = DECK_HEIGHT - 1.2; // the bevel adds 1.2 m above the extrude: sink the hull so its top stays just under the deck slab instead of ridging through it
   // The extrude puts the pointed bow at +z; the ship sails -z, so turn the
   // hull around: the bow leads, the flat stern faces the landing approach.
   hull.rotation.y = Math.PI;
@@ -261,8 +364,13 @@ function buildCarrier() {
   group.add(deck);
 
   // Island superstructure, starboard side, with lit bridge windows.
-  const island = new THREE.Mesh(new THREE.BoxGeometry(12, 17, 34), islandMat);
-  island.position.set(25, DECK_HEIGHT + 8.5, 18);
+  // A beveled extrusion (12 wide, 17 tall, 34 long) — the old flat box
+  // read as a slab; the bevel catches the sun on every edge.
+  const island = new THREE.Mesh(
+    new THREE.ExtrudeGeometry(roundedRectShape(12, 17, 1.2), { depth: 34, bevelEnabled: true, bevelThickness: 0.6, bevelSize: 0.6, bevelSegments: 3 }),
+    islandMat,
+  );
+  island.position.set(25, DECK_HEIGHT + 8.5, 1); // shape is centred on y: base sits on the deck, top at +17.6
   island.castShadow = true;
   group.add(island);
   const windows = new THREE.Mesh(
@@ -271,7 +379,7 @@ function buildCarrier() {
   );
   windows.position.set(25, DECK_HEIGHT + 14.5, 18);
   group.add(windows);
-  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.9, 14, 8), islandMat);
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.9, 14, 16), islandMat);
   mast.position.set(25, DECK_HEIGHT + 24, 10);
   group.add(mast);
   const radar = new THREE.Mesh(new THREE.BoxGeometry(7, 0.5, 1.2), new THREE.MeshStandardMaterial({ color: 0xd8dde2, metalness: 0.6, roughness: 0.4 }));
@@ -293,7 +401,7 @@ function buildCarrier() {
   }
 
   // Deck-edge lights: amber dots the whole perimeter.
-  const lightGeo = new THREE.SphereGeometry(0.45, 8, 8);
+  const lightGeo = new THREE.SphereGeometry(0.45, 16, 12);
   const lightMat = new THREE.MeshBasicMaterial({ color: 0xffb347 });
   for (let z = -150; z <= 150; z += 30) {
     for (const x of [-36, 36]) {
@@ -317,7 +425,7 @@ function buildCarrier() {
 
 // The dawn sky: a gradient dome plus the sun's glow, in one shader.
 function buildSky() {
-  const geo = new THREE.SphereGeometry(4800, 32, 16);
+  const geo = new THREE.SphereGeometry(4800, 48, 24);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
@@ -353,7 +461,7 @@ function buildSky() {
 // fragment shader that mixes deep water, sun glint and crest foam, so it
 // reads as a real dawn ocean and never as a flat blue sheet.
 function buildSea() {
-  const geo = new THREE.PlaneGeometry(7000, 7000, 110, 110);
+  const geo = new THREE.PlaneGeometry(7000, 7000, 128, 128);
   geo.rotateX(-Math.PI / 2);
   const mat = new THREE.ShaderMaterial({
     uniforms: {
@@ -451,6 +559,26 @@ export function buildScene(seed) {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
+  // Adaptive resolution (aturan 9): the internal render width climbs in
+  // steps — 1280 → 1920 → 2560 → 3840 (4K) — while frames stay cheap,
+  // and steps back down when they get heavy. Target: 60 FPS. The canvas
+  // CSS size never changes, only the drawing-buffer scale, so the HUD and
+  // the layout are untouched. The baseline tier is 1280 — exactly what
+  // the game rendered before — so a slow machine (or this VM's software
+  // renderer) simply stays there and nothing gets slower. The ratio is
+  // capped at 3x the CSS width: a 4K buffer on a phone would be tens of
+  // millions of pixels for nothing.
+  const TIERS = [1280, 1920, 2560, 3840];
+  let tierIdx = 0;
+  let tierLocked = false;
+  let emaFrameMs = null;
+  let emaRenderMs = null;
+  let framesSinceEval = 0;
+  function applyTier() {
+    const w = Math.max(320, window.innerWidth);
+    renderer.setPixelRatio(Math.min(TIERS[tierIdx] / w, 3));
+  }
+
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(0xd98a52, 900, 4200);
   const camera = new THREE.PerspectiveCamera(62, 1280 / 720, 0.5, 9000);
@@ -464,6 +592,7 @@ export function buildScene(seed) {
     renderer.setSize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    applyTier();
   }
   fitRenderer();
   window.addEventListener('resize', fitRenderer);
@@ -479,7 +608,7 @@ export function buildScene(seed) {
   sun.shadow.camera.bottom = -260;
   sun.shadow.camera.far = 2600;
   scene.add(sun);
-  scene.add(new THREE.HemisphereLight(0x8a7bb8, 0x1a2a33, 1.15));
+  scene.add(new THREE.HemisphereLight(0x8a7bb8, 0x1a2a33, 1.3));
   // A cool fill from behind-left (the camera side) so the jet's shadowed
   // flank reads instead of going black.
   const fill = new THREE.DirectionalLight(0x8fb4ff, 0.55);
@@ -543,6 +672,50 @@ export function buildScene(seed) {
     gulls,
     glowTex,
     sun,
+    // Lock the render tier (?tier=3840 for hi-res screenshot capture: the
+    // capture renders one frame at the locked tier, then the page
+    // screenshot downscales it to 1280x720). A locked tier disables the
+    // adaptive scaler.
+    setTier(width, lock = false) {
+      const i = TIERS.indexOf(width);
+      if (i >= 0) {
+        tierIdx = i;
+        if (lock) tierLocked = true;
+        applyTier();
+      }
+    },
+    getTier() {
+      return {
+        tier: TIERS[tierIdx],
+        tierIdx,
+        ratio: Number(renderer.getPixelRatio().toFixed(2)),
+        emaFrameMs: emaFrameMs === null ? null : Number(emaFrameMs.toFixed(1)),
+        emaRenderMs: emaRenderMs === null ? null : Number(emaRenderMs.toFixed(1)),
+        locked: tierLocked,
+      };
+    },
+    // Called once per animation frame with the frame interval and the
+    // render cost (both ms): steps the tier up when both are cheap, down
+    // when either is heavy. One step per evaluation, at most once every
+    // 90 frames, so the resolution never hunts up and down every frame.
+    // rAF intervals are vsync-bound (~16.7 ms at 60 Hz) even on an idle
+    // GPU, so the frame interval alone cannot prove headroom — the render
+    // cost is the deciding signal for stepping up.
+    adaptiveTick(frameMs, renderMs) {
+      if (tierLocked) return;
+      emaFrameMs = emaFrameMs === null ? frameMs : emaFrameMs * 0.94 + frameMs * 0.06;
+      emaRenderMs = emaRenderMs === null ? renderMs : emaRenderMs * 0.94 + renderMs * 0.06;
+      framesSinceEval += 1;
+      if (framesSinceEval < 90) return;
+      framesSinceEval = 0;
+      if (emaFrameMs < 20 && emaRenderMs < 9 && tierIdx < TIERS.length - 1) {
+        tierIdx += 1;
+        applyTier();
+      } else if ((emaFrameMs > 24 || emaRenderMs > 15) && tierIdx > 0) {
+        tierIdx -= 1;
+        applyTier();
+      }
+    },
     // Rebuild the ring meshes for a course (called when the mode changes).
     setRings(rings) {
       for (const m of ringMeshes) ringGroup.remove(m);
@@ -550,12 +723,12 @@ export function buildScene(seed) {
       for (const r of rings) {
         const g = new THREE.Group();
         const torus = new THREE.Mesh(
-          new THREE.TorusGeometry(r.radius, Math.max(0.7, r.radius * 0.06), 12, 40),
+          new THREE.TorusGeometry(r.radius, Math.max(0.7, r.radius * 0.06), 24, 64),
           new THREE.MeshBasicMaterial({ color: r.passed ? 0x37d67a : 0xff8c2e, transparent: true, opacity: 0.95 }),
         );
         g.add(torus);
         const disc = new THREE.Mesh(
-          new THREE.CircleGeometry(r.radius * 0.96, 32),
+          new THREE.CircleGeometry(r.radius * 0.96, 48),
           new THREE.MeshBasicMaterial({ color: 0xff8c2e, transparent: true, opacity: 0.07, side: THREE.DoubleSide, depthWrite: false }),
         );
         g.add(disc);
